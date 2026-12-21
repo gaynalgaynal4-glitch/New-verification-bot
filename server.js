@@ -31,7 +31,19 @@ const key = challenge => `jv:telegram-login:${challenge}`;
 const randomChallenge = () => crypto.randomBytes(24).toString("hex");
 const safeDevice = value => String(value || "Browser extension").replace(/[\r\n\0]/g, " ").slice(0, 120) || "Browser extension";
 
-app.get("/health", (_req, res) => res.json({ status: "ok", service: "kuronai-telegram-login" }));
+let redisReady = false;
+let botReady = false;
+
+app.get("/", (_req, res) => res.json({ service: "kuronai-telegram-login", status: "running", health: "/health" }));
+app.get("/health", (_req, res) => {
+  const ready = redisReady && botReady;
+  res.status(ready ? 200 : 503).json({
+    status: ready ? "ok" : "starting",
+    service: "kuronai-telegram-login",
+    redis: redisReady ? "connected" : "connecting",
+    telegram_bot: botReady ? "running" : "starting"
+  });
+});
 app.get("/v1/config", (_req, res) => res.json({ bot_username: BOT_USERNAME }));
 app.post("/v1/login/start", async (req, res, next) => {
   try {
@@ -124,10 +136,40 @@ app.get("/v1/telegram-photo/*", async (req, res) => {
 app.use((err, _req, res, _next) => { console.error("[Kuronai login]", err); res.status(500).json({ status: "error", error: "Login service error." }); });
 bot.catch(err => console.error("Telegram bot error:", err));
 const port = Number(process.env.PORT || 10000);
-(async () => {
-  await redis.ping();
-  await bot.launch({ dropPendingUpdates: true });
-  app.listen(port, "0.0.0.0", () => console.log(`Kuronai Telegram login service listening on ${port}`));
-})();
-process.once("SIGINT", () => bot.stop("SIGINT"));
-process.once("SIGTERM", () => bot.stop("SIGTERM"));
+
+// Bind the HTTP port immediately so Render can detect the web service
+// while Redis and Telegram initialize in the background.
+const httpServer = app.listen(port, "0.0.0.0", () => {
+  console.log(`Kuronai Telegram login HTTP server listening on 0.0.0.0:${port}`);
+  initializeDependencies();
+});
+
+async function initializeDependencies() {
+  try {
+    await redis.ping();
+    redisReady = true;
+    console.log("Upstash Redis connection successful.");
+  } catch (err) {
+    redisReady = false;
+    console.error("Upstash Redis startup check failed:", err.message);
+    return;
+  }
+
+  try {
+    await bot.launch({ dropPendingUpdates: true });
+    botReady = true;
+    console.log("Telegram bot polling started successfully.");
+  } catch (err) {
+    botReady = false;
+    console.error("Telegram bot startup failed:", err.message);
+  }
+}
+
+function shutdown(signal) {
+  console.log(`Received ${signal}; shutting down.`);
+  try { bot.stop(signal); } catch {}
+  httpServer.close(() => process.exit(0));
+  setTimeout(() => process.exit(1), 10000).unref();
+}
+process.once("SIGINT", () => shutdown("SIGINT"));
+process.once("SIGTERM", () => shutdown("SIGTERM"));
