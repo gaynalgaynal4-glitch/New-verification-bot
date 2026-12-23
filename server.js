@@ -47,6 +47,12 @@ app.use((req, res, next) => {
   next();
 });
 const bot = new Telegraf(BOT_TOKEN);
+bot.use(async (ctx, next) => {
+  if (ctx.message?.text?.startsWith("/")) {
+    console.log(`[TELEGRAM] Command received: ${ctx.message.text.split(/\\s+/)[0]} from UID ${ctx.from?.id || "unknown"}`);
+  }
+  return next();
+});
 const TTL_SECONDS = 300;
 const key = challenge => `jv:telegram-login:${challenge}`;
 const randomChallenge = () => crypto.randomBytes(24).toString("hex");
@@ -163,15 +169,47 @@ bot.command("myid", async ctx => {
   return ctx.reply(`Your Telegram numeric UID is: ${ctx.from.id}`);
 });
 bot.command("activate", async ctx => {
+  const adminId = String(ctx.from?.id || "");
+  console.log(`[ADMIN] /activate received from Telegram UID ${adminId || "unknown"}`);
+
   if (!isAdmin(ctx)) {
-    return ctx.reply(`⛔ Not authorized. Your Telegram UID is ${ctx.from.id}. Ask the bot owner to add this UID to ADMIN_IDS.`);
+    console.warn(`[ADMIN] /activate denied for UID ${adminId || "unknown"}`);
+    return ctx.reply(`⛔ Not authorized. Your Telegram UID is ${adminId || "unavailable"}. Ask the bot owner to add this UID to ADMIN_IDS.`);
   }
+
+  // Acknowledge first: never leave the admin waiting on an Upstash request.
+  let acknowledgement;
   try {
-    await redis.set(adminFlowKey(ctx.from.id), JSON.stringify({ step: "uid" }), { ex: 600 });
-    return ctx.reply("Send the customer's numeric Telegram UID. Usernames are not accepted because they can change. Send /cancel to stop.");
+    acknowledgement = await ctx.reply("⏳ Opening the plan activation menu…");
+  } catch (replyErr) {
+    console.error("[ADMIN] Could not send /activate acknowledgement:", replyErr.message);
+    throw replyErr;
+  }
+
+  try {
+    await Promise.race([
+      redis.set(adminFlowKey(adminId), JSON.stringify({ step: "uid" }), { ex: 600 }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Upstash Redis request timed out after 8 seconds")), 8000))
+    ]);
+    return ctx.telegram.editMessageText(
+      ctx.chat.id,
+      acknowledgement.message_id,
+      undefined,
+      "Send the customer's numeric Telegram UID. Usernames are not accepted because they can change. Send /cancel to stop."
+    );
   } catch (err) {
-    console.error("/activate could not create admin flow:", err);
-    return ctx.reply("⚠️ I received /activate, but cannot access Upstash Redis right now. Check UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN in Render, then try again.");
+    console.error("[ADMIN] /activate could not create admin flow:", err.message || err);
+    try {
+      return ctx.telegram.editMessageText(
+        ctx.chat.id,
+        acknowledgement.message_id,
+        undefined,
+        "⚠️ I received /activate, but could not save the activation session in Upstash Redis. Check UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN in Render, then try again."
+      );
+    } catch (editErr) {
+      console.error("[ADMIN] Could not update /activate acknowledgement:", editErr.message);
+      return ctx.reply("⚠️ Activation session could not be saved. Check the Upstash Redis environment variables and Render logs.");
+    }
   }
 });
 bot.command("cancel", async ctx => {

@@ -50,3 +50,11 @@ The extension receives a random account session token at login and calls `GET /v
 ## Extension plan limits
 
 The paired JV Studio extension enforces these local file-size checks: Free 70 MB; Premium Jarvis 300 MB and Luna 90 MB; Pro Jarvis 200 MB and Luna 1,536 MB when re-encoding is ON or 400 MB when OFF. The processing server must also accept the corresponding request/body sizes; browser-side checks cannot increase the Render processing server's own upload/body limit.
+
+
+## Version 1.3 — `/activate` no-response fix
+
+- `/activate` now logs the sender UID and acknowledges the command before writing the activation flow to Redis.
+- The Upstash write has an 8-second timeout and produces a visible error instead of leaving the command unanswered.
+- Telegram command updates are logged without logging bot tokens or Redis credentials.
+- If `/activate` still does not respond, check Render logs for `[TELEGRAM] Command received` and `[ADMIN] /activate received`.
