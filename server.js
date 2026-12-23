@@ -159,10 +159,20 @@ bot.action(/^verify_([a-f0-9]{48})$/, async ctx => {
   await completeLogin(ctx, ctx.match[1]);
 });
 // Admin-only manual subscription activation. State is stored in Redis so it survives restarts.
+bot.command("myid", async ctx => {
+  return ctx.reply(`Your Telegram numeric UID is: ${ctx.from.id}`);
+});
 bot.command("activate", async ctx => {
-  if (!adminOnly(ctx)) return;
-  await redis.set(adminFlowKey(ctx.from.id), JSON.stringify({ step: "uid" }), { ex: 600 });
-  return ctx.reply("Send the customer's numeric Telegram UID. Usernames are not accepted because they can change.");
+  if (!isAdmin(ctx)) {
+    return ctx.reply(`⛔ Not authorized. Your Telegram UID is ${ctx.from.id}. Ask the bot owner to add this UID to ADMIN_IDS.`);
+  }
+  try {
+    await redis.set(adminFlowKey(ctx.from.id), JSON.stringify({ step: "uid" }), { ex: 600 });
+    return ctx.reply("Send the customer's numeric Telegram UID. Usernames are not accepted because they can change. Send /cancel to stop.");
+  } catch (err) {
+    console.error("/activate could not create admin flow:", err);
+    return ctx.reply("⚠️ I received /activate, but cannot access Upstash Redis right now. Check UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN in Render, then try again.");
+  }
 });
 bot.command("cancel", async ctx => {
   if (!adminOnly(ctx)) return;
@@ -236,6 +246,18 @@ const httpServer = app.listen(port, "0.0.0.0", () => {
 });
 
 async function initializeDependencies() {
+  // Start Telegram polling independently from Redis. A temporary Redis outage
+  // must not prevent the bot from replying to /activate or explaining the issue.
+  try {
+    await bot.launch({ dropPendingUpdates: false });
+    botReady = true;
+    console.log("Telegram bot polling started successfully.");
+  } catch (err) {
+    botReady = false;
+    console.error("Telegram bot startup failed:", err.message);
+    console.error("Check BOT_TOKEN and ensure only one Render instance/process is polling this bot token.");
+  }
+
   try {
     await redis.ping();
     redisReady = true;
@@ -243,16 +265,7 @@ async function initializeDependencies() {
   } catch (err) {
     redisReady = false;
     console.error("Upstash Redis startup check failed:", err.message);
-    return;
-  }
-
-  try {
-    await bot.launch({ dropPendingUpdates: true });
-    botReady = true;
-    console.log("Telegram bot polling started successfully.");
-  } catch (err) {
-    botReady = false;
-    console.error("Telegram bot startup failed:", err.message);
+    console.error("Telegram polling remains active; Redis-dependent commands will return an error until Redis is available.");
   }
 }
 
