@@ -3,6 +3,7 @@ const express = require("express");
 const crypto = require("crypto");
 const { Telegraf } = require("telegraf");
 const { Redis } = require("@upstash/redis");
+const { registerActivation } = require("./activation");
 
 const required = ["BOT_TOKEN", "BOT_USERNAME", "JV_LUNA_SILENT_TOKEN", "KURONAI_TG_ID", "REQUIRED_CHANNEL", "JOIN_CHANNEL_URL", "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"];
 for (const key of required) if (!process.env[key]) throw new Error(`Missing environment variable: ${key}`);
@@ -19,22 +20,31 @@ const SALES_TELEGRAM_USERNAME = String(process.env.SALES_TELEGRAM_USERNAME || "j
 const ACCOUNT_SESSION_TTL = 60 * 60 * 24 * 90;
 const accountKey = id => `jv:account:${id}`;
 const sessionKey = token => `jv:account-session:${token}`;
-const adminFlowKey = id => `jv:admin-activation:${id}`;
+// Jarvis upload limit for Premium, in MB. Sent to the extension with the plan.
+const PREMIUM_JARVIS_MB = Number(process.env.PREMIUM_JARVIS_LIMIT_MB) > 0 ? Number(process.env.PREMIUM_JARVIS_LIMIT_MB) : 300;
 const normalizePlan = plan => ["premium", "pro"].includes(String(plan || "").toLowerCase()) ? String(plan).toLowerCase() : "free";
 async function getAccountPlan(telegramId) {
   const raw = await redis.get(accountKey(telegramId));
   const account = typeof raw === "string" ? JSON.parse(raw) : raw;
-  if (!account) return { plan: DEFAULT_PLAN, expires_at: null, active: true };
-  if (account.expires_at && Date.now() >= Number(account.expires_at)) {
-    await redis.del(accountKey(telegramId));
-    return { plan: "free", expires_at: null, active: false };
+  const free = { plan: DEFAULT_PLAN, expires_at: null, active: true };
+  if (!account) return free;
+  // Expired records are removed by the Redis TTL; never report them as paid.
+  if ((account.status && account.status !== "active") || (account.expires_at && Date.now() >= Number(account.expires_at))) {
+    return { ...free, active: false };
   }
   return { plan: normalizePlan(account.plan), expires_at: account.expires_at || null, active: true };
 }
 function isAdmin(ctx) { return ADMIN_IDS.has(String(ctx.from?.id || "")); }
-function adminOnly(ctx) { if (isAdmin(ctx)) return true; ctx.reply("⛔ This command is restricted to authorized administrators."); return false; }
 
-const redis = new Redis({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN });
+// Every Redis call gets a deadline so one slow request cannot stall Telegram update processing.
+const REDIS_TIMEOUT_MS = Number(process.env.REDIS_TIMEOUT_MS) || 8000;
+const rawRedis = new Redis({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN });
+function withTimeout(promise) {
+  let timer;
+  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Upstash Redis request timed out")), REDIS_TIMEOUT_MS); });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+const redis = Object.fromEntries(["get", "set", "del", "getdel", "ping"].map(name => [name, (...args) => withTimeout(rawRedis[name](...args))]));
 const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "32kb" }));
@@ -49,7 +59,7 @@ app.use((req, res, next) => {
 const bot = new Telegraf(BOT_TOKEN);
 bot.use(async (ctx, next) => {
   if (ctx.message?.text?.startsWith("/")) {
-    console.log(`[TELEGRAM] Command received: ${ctx.message.text.split(/\\s+/)[0]} from UID ${ctx.from?.id || "unknown"}`);
+    console.log(`[TELEGRAM] Command received: ${ctx.message.text.split(/\s+/)[0]} from UID ${ctx.from?.id || "unknown"}`);
   }
   return next();
 });
@@ -63,9 +73,10 @@ let botReady = false;
 
 app.get("/", (_req, res) => res.json({ service: "kuronai-telegram-login", status: "running", health: "/health" }));
 app.get("/health", (_req, res) => {
-  const ready = redisReady && botReady;
-  res.status(ready ? 200 : 503).json({
-    status: ready ? "ok" : "starting",
+  // Always 200 while the web server is up. A 503 here makes Render cancel the deploy,
+  // and Telegram polling can be briefly blocked by the previous instance during a deploy.
+  res.json({
+    status: redisReady && botReady ? "ok" : "degraded",
     service: "kuronai-telegram-login",
     redis: redisReady ? "connected" : "connecting",
     telegram_bot: botReady ? "running" : "starting"
@@ -79,7 +90,7 @@ app.get("/v1/account/plan", async (req, res, next) => {
     const telegramId = await redis.get(sessionKey(token));
     if (!telegramId) return res.status(401).json({ status: "error", error: "Session expired" });
     const plan = await getAccountPlan(String(telegramId));
-    res.set("Cache-Control", "no-store").json({ status: "ok", telegram_id: String(telegramId), ...plan });
+    res.set("Cache-Control", "no-store").json({ status: "ok", telegram_id: String(telegramId), ...plan, premium_jarvis_mb: PREMIUM_JARVIS_MB });
   } catch (err) { next(err); }
 });
 app.post("/v1/login/start", async (req, res, next) => {
@@ -144,6 +155,7 @@ async function completeLogin(ctx, challenge) {
     photo_url: photoUrl,
     plan: accountPlan.plan,
     expires_at: accountPlan.expires_at,
+    premium_jarvis_mb: PREMIUM_JARVIS_MB,
     account_token: accountToken,
     device_name: ticket.device_name || "Browser extension",
     luna_silent_token: LUNA_SILENT_TOKEN,
@@ -164,103 +176,10 @@ bot.action(/^verify_([a-f0-9]{48})$/, async ctx => {
   await ctx.answerCbQuery("Checking channel membership…");
   await completeLogin(ctx, ctx.match[1]);
 });
-// Admin-only manual subscription activation. State is stored in Redis so it survives restarts.
 bot.command("myid", async ctx => {
   return ctx.reply(`Your Telegram numeric UID is: ${ctx.from.id}`);
 });
-bot.command("activate", async ctx => {
-  const adminId = String(ctx.from?.id || "");
-  console.log(`[ADMIN] /activate received from Telegram UID ${adminId || "unknown"}`);
-
-  if (!isAdmin(ctx)) {
-    console.warn(`[ADMIN] /activate denied for UID ${adminId || "unknown"}`);
-    return ctx.reply(`⛔ Not authorized. Your Telegram UID is ${adminId || "unavailable"}. Ask the bot owner to add this UID to ADMIN_IDS.`);
-  }
-
-  // Acknowledge first: never leave the admin waiting on an Upstash request.
-  let acknowledgement;
-  try {
-    acknowledgement = await ctx.reply("⏳ Opening the plan activation menu…");
-  } catch (replyErr) {
-    console.error("[ADMIN] Could not send /activate acknowledgement:", replyErr.message);
-    throw replyErr;
-  }
-
-  try {
-    await Promise.race([
-      redis.set(adminFlowKey(adminId), JSON.stringify({ step: "uid" }), { ex: 600 }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("Upstash Redis request timed out after 8 seconds")), 8000))
-    ]);
-    return ctx.telegram.editMessageText(
-      ctx.chat.id,
-      acknowledgement.message_id,
-      undefined,
-      "Send the customer's numeric Telegram UID. Usernames are not accepted because they can change. Send /cancel to stop."
-    );
-  } catch (err) {
-    console.error("[ADMIN] /activate could not create admin flow:", err.message || err);
-    try {
-      return ctx.telegram.editMessageText(
-        ctx.chat.id,
-        acknowledgement.message_id,
-        undefined,
-        "⚠️ I received /activate, but could not save the activation session in Upstash Redis. Check UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN in Render, then try again."
-      );
-    } catch (editErr) {
-      console.error("[ADMIN] Could not update /activate acknowledgement:", editErr.message);
-      return ctx.reply("⚠️ Activation session could not be saved. Check the Upstash Redis environment variables and Render logs.");
-    }
-  }
-});
-bot.command("cancel", async ctx => {
-  if (!adminOnly(ctx)) return;
-  await redis.del(adminFlowKey(ctx.from.id));
-  return ctx.reply("Activation cancelled.");
-});
-bot.command("plan", async ctx => {
-  if (!adminOnly(ctx)) return;
-  const target = String(ctx.message.text || "").split(/\s+/)[1] || "";
-  if (!/^\d+$/.test(target)) return ctx.reply("Usage: /plan TELEGRAM_UID");
-  const plan = await getAccountPlan(target);
-  return ctx.reply(`UID: ${target}\nPlan: ${plan.plan.toUpperCase()}\nExpiry: ${plan.expires_at ? new Date(Number(plan.expires_at)).toISOString() : "No expiry / Free"}`);
-});
-bot.action(/^jvactivate:(premium|pro):(1|3):(\d+)$/, async ctx => {
-  if (!adminOnly(ctx)) return ctx.answerCbQuery("Not authorized", { show_alert: true });
-  const [, plan, months, target] = ctx.match;
-  const durationMs = Number(months) * 30 * 24 * 60 * 60 * 1000;
-  const expiresAt = Date.now() + durationMs;
-  const record = { plan, activated_at: Date.now(), expires_at: expiresAt, activated_by: String(ctx.from.id), duration_months: Number(months) };
-  await redis.set(accountKey(target), JSON.stringify(record), { ex: Math.ceil(durationMs / 1000) });
-  await redis.del(adminFlowKey(ctx.from.id));
-  await ctx.editMessageText(`✅ Plan activated\nUID: ${target}\nPlan: ${plan.toUpperCase()}\nDuration: ${months} month(s)\nExpires: ${new Date(expiresAt).toISOString()}`);
-  await ctx.answerCbQuery("Plan activated");
-});
-bot.on("text", async ctx => {
-  if (!isAdmin(ctx) || String(ctx.message.text || "").startsWith("/")) return;
-  const raw = await redis.get(adminFlowKey(ctx.from.id));
-  if (!raw) return;
-  const flow = typeof raw === "string" ? JSON.parse(raw) : raw;
-  const input = String(ctx.message.text || "").trim();
-  if (flow.step === "uid") {
-    if (!/^\d{5,20}$/.test(input)) return ctx.reply("Invalid Telegram UID. Send only the numeric UID, or /cancel.");
-    flow.telegram_id = input; flow.step = "plan";
-    await redis.set(adminFlowKey(ctx.from.id), JSON.stringify(flow), { ex: 600 });
-    return ctx.reply(`Customer UID: ${input}\nChoose the plan:`, { reply_markup: { inline_keyboard: [[
-      { text: "⭐ Premium", callback_data: `jvchoose:premium:${input}` },
-      { text: "🚀 Pro", callback_data: `jvchoose:pro:${input}` }
-    ]] } });
-  }
-});
-// Plan selection is followed by duration selection.
-bot.action(/^jvchoose:(premium|pro):(\d+)$/, async ctx => {
-  if (!adminOnly(ctx)) return ctx.answerCbQuery("Not authorized", { show_alert: true });
-  const [, plan, target] = ctx.match;
-  await ctx.editMessageText(`UID: ${target}\nPlan: ${plan.toUpperCase()}\nChoose duration:`, { reply_markup: { inline_keyboard: [[
-    { text: "1 Month", callback_data: `jvactivate:${plan}:1:${target}` },
-    { text: "3 Months", callback_data: `jvactivate:${plan}:3:${target}` }
-  ]] } });
-  await ctx.answerCbQuery();
-});
+registerActivation(bot, { redis, isAdmin });
 app.get("/v1/telegram-photo/*", async (req, res) => {
   const filePath = req.params[0];
   if (!filePath || filePath.includes("..")) return res.sendStatus(400);
@@ -283,27 +202,34 @@ const httpServer = app.listen(port, "0.0.0.0", () => {
   initializeDependencies();
 });
 
-async function initializeDependencies() {
-  // Start Telegram polling independently from Redis. A temporary Redis outage
-  // must not prevent the bot from replying to /activate or explaining the issue.
-  try {
-    await bot.launch({ dropPendingUpdates: false });
-    botReady = true;
-    console.log("Telegram bot polling started successfully.");
-  } catch (err) {
-    botReady = false;
-    console.error("Telegram bot startup failed:", err.message);
-    console.error("Check BOT_TOKEN and ensure only one Render instance/process is polling this bot token.");
-  }
+function initializeDependencies() {
+  startPolling();
+  checkRedis();
+}
 
+// bot.launch() resolves only when polling STOPS, so never await it before doing other work.
+function startPolling(delayMs = 5000) {
+  bot.launch({ dropPendingUpdates: false }, () => {
+    botReady = true;
+    console.log("Telegram bot polling started.");
+  }).catch(err => {
+    botReady = false;
+    console.error("Telegram polling failed:", err.message);
+    if (/409/.test(err.message)) console.error("409 Conflict: another process is using this BOT_TOKEN.");
+    console.error(`Retrying in ${delayMs / 1000}s.`);
+    setTimeout(() => startPolling(Math.min(delayMs * 2, 60000)), delayMs);
+  });
+}
+
+async function checkRedis() {
   try {
     await redis.ping();
     redisReady = true;
     console.log("Upstash Redis connection successful.");
   } catch (err) {
     redisReady = false;
-    console.error("Upstash Redis startup check failed:", err.message);
-    console.error("Telegram polling remains active; Redis-dependent commands will return an error until Redis is available.");
+    console.error("Upstash Redis check failed:", err.message);
+    setTimeout(checkRedis, 30000).unref();
   }
 }
 

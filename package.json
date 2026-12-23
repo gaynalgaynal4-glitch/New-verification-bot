@@ -1,6 +1,6 @@
 {
   "name": "kuronai-telegram-login-bot",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "private": true,
   "description": "Render-ready Telegram login bridge for JV Studio and Kuronai",
   "main": "server.js",

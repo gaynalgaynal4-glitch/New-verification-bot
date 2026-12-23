@@ -39,7 +39,7 @@ This project directory contains `package.json` and `server.js`. Configure the Re
 - Start Command: `npm start`
 - Health Check Path: `/health`
 
-The HTTP listener now binds to `0.0.0.0:$PORT` before Redis and Telegram initialization. This allows Render to detect the web service while dependencies start. `/health` returns HTTP 503 until both Redis and Telegram are ready, then returns HTTP 200.
+The HTTP listener now binds to `0.0.0.0:$PORT` before Redis and Telegram initialization. This allows Render to detect the web service while dependencies start. `/health` returns HTTP 200 while the web server is up; the body shows Redis and Telegram status.
 
 ## Manual Premium / Pro activation
 
@@ -51,10 +51,8 @@ The extension receives a random account session token at login and calls `GET /v
 
 The paired JV Studio extension enforces these local file-size checks: Free 70 MB; Premium Jarvis 300 MB and Luna 90 MB; Pro Jarvis 200 MB and Luna 1,536 MB when re-encoding is ON or 400 MB when OFF. The processing server must also accept the corresponding request/body sizes; browser-side checks cannot increase the Render processing server's own upload/body limit.
 
+## Version 2.1.0
 
-## Version 1.3 — `/activate` no-response fix
-
-- `/activate` now logs the sender UID and acknowledges the command before writing the activation flow to Redis.
-- The Upstash write has an 8-second timeout and produces a visible error instead of leaving the command unanswered.
-- Telegram command updates are logged without logging bot tokens or Redis credentials.
-- If `/activate` still does not respond, check Render logs for `[TELEGRAM] Command received` and `[ADMIN] /activate received`.
+- Fixed: `await bot.launch()` blocked startup, so `/health` stayed at 503.
+- Activation has a Confirm step, single-use session buttons, calendar-month expiry (UTC) and Redis timeouts.
+- Optional `PREMIUM_JARVIS_LIMIT_MB` (default 300) and `REDIS_TIMEOUT_MS` (default 8000).
