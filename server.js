@@ -12,7 +12,28 @@ const LUNA_SILENT_TOKEN = process.env.JV_LUNA_SILENT_TOKEN;
 const KURONAI_TG_ID = String(process.env.KURONAI_TG_ID);
 const REQUIRED_CHANNEL = process.env.REQUIRED_CHANNEL;
 const JOIN_CHANNEL_URL = process.env.JOIN_CHANNEL_URL;
-const DEFAULT_PLAN = process.env.DEFAULT_PLAN || "free";
+const DEFAULT_PLAN = "free";
+const ADMIN_IDS = new Set(String(process.env.ADMIN_IDS || "").split(/[ ,;]+/).map(v => v.trim()).filter(v => /^\d+$/.test(v)));
+if (!ADMIN_IDS.size) throw new Error("Missing ADMIN_IDS (comma-separated Telegram numeric UIDs for owner/admins)");
+const SALES_TELEGRAM_USERNAME = String(process.env.SALES_TELEGRAM_USERNAME || "jv_admin1").replace(/^@/, "");
+const ACCOUNT_SESSION_TTL = 60 * 60 * 24 * 90;
+const accountKey = id => `jv:account:${id}`;
+const sessionKey = token => `jv:account-session:${token}`;
+const adminFlowKey = id => `jv:admin-activation:${id}`;
+const normalizePlan = plan => ["premium", "pro"].includes(String(plan || "").toLowerCase()) ? String(plan).toLowerCase() : "free";
+async function getAccountPlan(telegramId) {
+  const raw = await redis.get(accountKey(telegramId));
+  const account = typeof raw === "string" ? JSON.parse(raw) : raw;
+  if (!account) return { plan: DEFAULT_PLAN, expires_at: null, active: true };
+  if (account.expires_at && Date.now() >= Number(account.expires_at)) {
+    await redis.del(accountKey(telegramId));
+    return { plan: "free", expires_at: null, active: false };
+  }
+  return { plan: normalizePlan(account.plan), expires_at: account.expires_at || null, active: true };
+}
+function isAdmin(ctx) { return ADMIN_IDS.has(String(ctx.from?.id || "")); }
+function adminOnly(ctx) { if (isAdmin(ctx)) return true; ctx.reply("⛔ This command is restricted to authorized administrators."); return false; }
+
 const redis = new Redis({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN });
 const app = express();
 app.disable("x-powered-by");
@@ -20,7 +41,7 @@ app.use(express.json({ limit: "32kb" }));
 app.use((req, res, next) => {
   res.set("Access-Control-Allow-Origin", "*");
   res.set("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.set("Access-Control-Allow-Headers", "Content-Type");
+  res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
   res.set("Access-Control-Max-Age", "86400");
   if (req.method === "OPTIONS") return res.sendStatus(204);
   next();
@@ -44,7 +65,17 @@ app.get("/health", (_req, res) => {
     telegram_bot: botReady ? "running" : "starting"
   });
 });
-app.get("/v1/config", (_req, res) => res.json({ bot_username: BOT_USERNAME }));
+app.get("/v1/config", (_req, res) => res.json({ bot_username: BOT_USERNAME, sales_telegram_username: SALES_TELEGRAM_USERNAME }));
+app.get("/v1/account/plan", async (req, res, next) => {
+  try {
+    const token = String(req.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
+    if (!/^[a-f0-9]{64}$/.test(token)) return res.status(401).json({ status: "error", error: "Unauthorized" });
+    const telegramId = await redis.get(sessionKey(token));
+    if (!telegramId) return res.status(401).json({ status: "error", error: "Session expired" });
+    const plan = await getAccountPlan(String(telegramId));
+    res.set("Cache-Control", "no-store").json({ status: "ok", telegram_id: String(telegramId), ...plan });
+  } catch (err) { next(err); }
+});
 app.post("/v1/login/start", async (req, res, next) => {
   try {
     const challenge = randomChallenge();
@@ -97,12 +128,17 @@ async function completeLogin(ctx, challenge) {
     ] } });
   }
   const photoUrl = await profilePhoto(ctx);
+  const accountPlan = await getAccountPlan(telegramId);
+  const accountToken = crypto.randomBytes(32).toString("hex");
+  await redis.set(sessionKey(accountToken), telegramId, { ex: ACCOUNT_SESSION_TTL });
   ticket.result = {
     telegram_id: telegramId,
     profile_name: [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ") || "Telegram user",
     username: ctx.from.username || null,
     photo_url: photoUrl,
-    plan: DEFAULT_PLAN,
+    plan: accountPlan.plan,
+    expires_at: accountPlan.expires_at,
+    account_token: accountToken,
     device_name: ticket.device_name || "Browser extension",
     luna_silent_token: LUNA_SILENT_TOKEN,
     kuronai_tg_id: KURONAI_TG_ID
@@ -121,6 +157,61 @@ bot.start(async ctx => {
 bot.action(/^verify_([a-f0-9]{48})$/, async ctx => {
   await ctx.answerCbQuery("Checking channel membership…");
   await completeLogin(ctx, ctx.match[1]);
+});
+// Admin-only manual subscription activation. State is stored in Redis so it survives restarts.
+bot.command("activate", async ctx => {
+  if (!adminOnly(ctx)) return;
+  await redis.set(adminFlowKey(ctx.from.id), JSON.stringify({ step: "uid" }), { ex: 600 });
+  return ctx.reply("Send the customer's numeric Telegram UID. Usernames are not accepted because they can change.");
+});
+bot.command("cancel", async ctx => {
+  if (!adminOnly(ctx)) return;
+  await redis.del(adminFlowKey(ctx.from.id));
+  return ctx.reply("Activation cancelled.");
+});
+bot.command("plan", async ctx => {
+  if (!adminOnly(ctx)) return;
+  const target = String(ctx.message.text || "").split(/\s+/)[1] || "";
+  if (!/^\d+$/.test(target)) return ctx.reply("Usage: /plan TELEGRAM_UID");
+  const plan = await getAccountPlan(target);
+  return ctx.reply(`UID: ${target}\nPlan: ${plan.plan.toUpperCase()}\nExpiry: ${plan.expires_at ? new Date(Number(plan.expires_at)).toISOString() : "No expiry / Free"}`);
+});
+bot.action(/^jvactivate:(premium|pro):(1|3):(\d+)$/, async ctx => {
+  if (!adminOnly(ctx)) return ctx.answerCbQuery("Not authorized", { show_alert: true });
+  const [, plan, months, target] = ctx.match;
+  const durationMs = Number(months) * 30 * 24 * 60 * 60 * 1000;
+  const expiresAt = Date.now() + durationMs;
+  const record = { plan, activated_at: Date.now(), expires_at: expiresAt, activated_by: String(ctx.from.id), duration_months: Number(months) };
+  await redis.set(accountKey(target), JSON.stringify(record), { ex: Math.ceil(durationMs / 1000) });
+  await redis.del(adminFlowKey(ctx.from.id));
+  await ctx.editMessageText(`✅ Plan activated\nUID: ${target}\nPlan: ${plan.toUpperCase()}\nDuration: ${months} month(s)\nExpires: ${new Date(expiresAt).toISOString()}`);
+  await ctx.answerCbQuery("Plan activated");
+});
+bot.on("text", async ctx => {
+  if (!isAdmin(ctx) || String(ctx.message.text || "").startsWith("/")) return;
+  const raw = await redis.get(adminFlowKey(ctx.from.id));
+  if (!raw) return;
+  const flow = typeof raw === "string" ? JSON.parse(raw) : raw;
+  const input = String(ctx.message.text || "").trim();
+  if (flow.step === "uid") {
+    if (!/^\d{5,20}$/.test(input)) return ctx.reply("Invalid Telegram UID. Send only the numeric UID, or /cancel.");
+    flow.telegram_id = input; flow.step = "plan";
+    await redis.set(adminFlowKey(ctx.from.id), JSON.stringify(flow), { ex: 600 });
+    return ctx.reply(`Customer UID: ${input}\nChoose the plan:`, { reply_markup: { inline_keyboard: [[
+      { text: "⭐ Premium", callback_data: `jvchoose:premium:${input}` },
+      { text: "🚀 Pro", callback_data: `jvchoose:pro:${input}` }
+    ]] } });
+  }
+});
+// Plan selection is followed by duration selection.
+bot.action(/^jvchoose:(premium|pro):(\d+)$/, async ctx => {
+  if (!adminOnly(ctx)) return ctx.answerCbQuery("Not authorized", { show_alert: true });
+  const [, plan, target] = ctx.match;
+  await ctx.editMessageText(`UID: ${target}\nPlan: ${plan.toUpperCase()}\nChoose duration:`, { reply_markup: { inline_keyboard: [[
+    { text: "1 Month", callback_data: `jvactivate:${plan}:1:${target}` },
+    { text: "3 Months", callback_data: `jvactivate:${plan}:3:${target}` }
+  ]] } });
+  await ctx.answerCbQuery();
 });
 app.get("/v1/telegram-photo/*", async (req, res) => {
   const filePath = req.params[0];

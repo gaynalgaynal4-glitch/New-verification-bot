@@ -11,7 +11,9 @@ This service verifies a one-time login challenge using Telegram, checks required
 - `REQUIRED_CHANNEL`: channel username (for example `@KuronaiUpdates`) or numeric channel ID.
 - `JOIN_CHANNEL_URL`: public or invite URL for the required channel.
 - `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`: Upstash Redis REST credentials.
-- `DEFAULT_PLAN`: optional, defaults to `free`.
+- `ADMIN_IDS`: required comma-separated numeric Telegram UIDs for you and every administrator allowed to activate subscriptions.
+- `SALES_TELEGRAM_USERNAME`: your personal Telegram username without `@`; defaults to `jv_admin1`. The extension opens this chat for Premium/Pro enquiries.
+- `DEFAULT_PLAN`: ignored for new accounts; new accounts always start on `free` until an admin activates a paid plan.
 
 Add the bot as an administrator of the required channel so Telegram can verify membership.
 
@@ -38,3 +40,13 @@ This project directory contains `package.json` and `server.js`. Configure the Re
 - Health Check Path: `/health`
 
 The HTTP listener now binds to `0.0.0.0:$PORT` before Redis and Telegram initialization. This allows Render to detect the web service while dependencies start. `/health` returns HTTP 503 until both Redis and Telegram are ready, then returns HTTP 200.
+
+## Manual Premium / Pro activation
+
+Only Telegram UIDs listed in `ADMIN_IDS` can use `/activate`, `/cancel`, or `/plan`. Run `/activate`, send the customer's numeric Telegram UID, choose Premium or Pro, then choose 1 month or 3 months. The bot stores the subscription and expiry in Upstash Redis using `jv:account:<TELEGRAM_UID>` keys. Paid plans expire automatically and the account returns to Free. Usernames are intentionally not used as identifiers; use the numeric Telegram UID when activating.
+
+The extension receives a random account session token at login and calls `GET /v1/account/plan` with `Authorization: Bearer <token>` to refresh the plan. Keep `ADMIN_IDS` private and never add ordinary users.
+
+## Extension plan limits
+
+The paired JV Studio extension enforces these local file-size checks: Free 70 MB; Premium Jarvis 300 MB and Luna 90 MB; Pro Jarvis 200 MB and Luna 1,536 MB when re-encoding is ON or 400 MB when OFF. The processing server must also accept the corresponding request/body sizes; browser-side checks cannot increase the Render processing server's own upload/body limit.

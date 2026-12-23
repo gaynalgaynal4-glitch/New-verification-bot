@@ -19,8 +19,10 @@ services:
         sync: false
       - key: JOIN_CHANNEL_URL
         sync: false
-      - key: DEFAULT_PLAN
-        value: free
+      - key: ADMIN_IDS
+        sync: false
+      - key: SALES_TELEGRAM_USERNAME
+        sync: false
       - key: UPSTASH_REDIS_REST_URL
         sync: false
       - key: UPSTASH_REDIS_REST_TOKEN
