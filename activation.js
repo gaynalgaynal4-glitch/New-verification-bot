@@ -2,6 +2,7 @@
 // Admin-only manual subscription activation. Session state lives in Redis so it survives restarts.
 const crypto = require("crypto");
 
+const { schedule } = require("./expiry");
 const SESSION_TTL = 600;
 const PLANS = { premium: "Premium", pro: "Pro" };
 const flowKey = id => `jv:admin-activation:${id}`;
@@ -81,14 +82,21 @@ function registerActivation(bot, { redis, isAdmin, log = console }) {
     }
   });
 
+  // Users see their own plan. Admins can also use /plan TELEGRAM_UID.
   bot.command("plan", async ctx => {
-    if (!(await allowed(ctx, "/plan"))) return;
-    const target = String(ctx.message.text || "").split(/\s+/)[1] || "";
-    if (!/^\d{5,20}$/.test(target)) return ctx.reply("Usage: /plan TELEGRAM_UID");
+    if (ctx.chat?.type !== "private") return ctx.reply("Send /plan to me in a private chat.");
+    const arg = String(ctx.message.text || "").trim().split(/\s+/)[1] || "";
+    const lookup = arg && isAdmin(ctx);
+    if (lookup && !/^\d{5,20}$/.test(arg)) return ctx.reply("Usage: /plan TELEGRAM_UID");
+    const target = lookup ? arg : String(ctx.from.id);
     try {
       const a = parse(await redis.get(accountKey(target)));
-      const live = a && Number(a.expires_at) > Date.now();
-      await ctx.reply(`UID: ${target}\nPlan: ${live ? String(a.plan).toUpperCase() : "FREE"}\nExpiry: ${live ? new Date(Number(a.expires_at)).toISOString() : "-"}`);
+      const end = Number(a?.expires_at);
+      const head = lookup ? `UID: ${target}\n` : "";
+      if (!(end > Date.now()) || (a.status && a.status !== "active")) return await ctx.reply(`${head}Plan: FREE\nNo active paid plan.`);
+      const min = Math.ceil((end - Date.now()) / 60000);
+      const date = ms => `${new Date(Number(ms)).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+      await ctx.reply(`${head}Plan: ${String(a.plan).toUpperCase()}\nActivated: ${a.activated_at ? date(a.activated_at) : "-"}\nExpires: ${date(end)}\nTime left: ${Math.floor(min / 1440)}d ${Math.floor(min % 1440 / 60)}h ${min % 60}m`);
     } catch (err) {
       fail("plan lookup failed", err);
       await ctx.reply(REDIS_DOWN);
@@ -165,6 +173,8 @@ function registerActivation(bot, { redis, isAdmin, log = console }) {
       fail(`Redis write FAILED for UID ${taken.telegram_id}`, err);
       return ctx.editMessageText(`❌ Activation NOT confirmed for UID ${taken.telegram_id}.\nCheck with /plan ${taken.telegram_id} before trying again.`);
     }
+    // The plan is already saved; a queue error must not report activation as failed.
+    try { await schedule(redis, taken.telegram_id, expiresAt); } catch (err) { fail("expiry notice not queued", err); }
     say(`Redis write OK; activation complete: UID ${taken.telegram_id}, ${taken.plan}, ${taken.months} month(s), by ${ctx.from.id}`);
     await ctx.editMessageText(`✅ Plan activated\nUID: ${taken.telegram_id}\nPlan: ${PLANS[taken.plan]}\nDuration: ${taken.months} month(s)\nExpires: ${new Date(expiresAt).toISOString()}`);
   });

@@ -43,7 +43,7 @@ The HTTP listener now binds to `0.0.0.0:$PORT` before Redis and Telegram initial
 
 ## Manual Premium / Pro activation
 
-Only Telegram UIDs listed in `ADMIN_IDS` can use `/activate`, `/cancel`, or `/plan`. Run `/activate`, send the customer's numeric Telegram UID, choose Premium or Pro, then choose 1 month or 3 months. The bot stores the subscription and expiry in Upstash Redis using `jv:account:<TELEGRAM_UID>` keys. Paid plans expire automatically and the account returns to Free. Usernames are intentionally not used as identifiers; use the numeric Telegram UID when activating.
+Only Telegram UIDs listed in `ADMIN_IDS` can use `/activate` or `/cancel`. Every user can send `/plan` to see their own plan (admins can add a UID). The bot sends one message when a paid plan expires. Run `/activate`, send the customer's numeric Telegram UID, choose Premium or Pro, then choose 1 month or 3 months. The bot stores the subscription and expiry in Upstash Redis using `jv:account:<TELEGRAM_UID>` keys. Paid plans expire automatically and the account returns to Free. Usernames are intentionally not used as identifiers; use the numeric Telegram UID when activating.
 
 The extension receives a random account session token at login and calls `GET /v1/account/plan` with `Authorization: Bearer <token>` to refresh the plan. Keep `ADMIN_IDS` private and never add ordinary users.
 

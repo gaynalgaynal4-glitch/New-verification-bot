@@ -4,6 +4,8 @@ const crypto = require("crypto");
 const { Telegraf } = require("telegraf");
 const { Redis } = require("@upstash/redis");
 const { registerActivation } = require("./activation");
+const { startExpiryNotices } = require("./expiry");
+const { addSession, backfillSessions, registerLogins } = require("./sessions");
 
 const required = ["BOT_TOKEN", "BOT_USERNAME", "JV_LUNA_SILENT_TOKEN", "KURONAI_TG_ID", "REQUIRED_CHANNEL", "JOIN_CHANNEL_URL", "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"];
 for (const key of required) if (!process.env[key]) throw new Error(`Missing environment variable: ${key}`);
@@ -26,13 +28,13 @@ const normalizePlan = plan => ["premium", "pro"].includes(String(plan || "").toL
 async function getAccountPlan(telegramId) {
   const raw = await redis.get(accountKey(telegramId));
   const account = typeof raw === "string" ? JSON.parse(raw) : raw;
-  const free = { plan: DEFAULT_PLAN, expires_at: null, active: true };
+  const free = { plan: DEFAULT_PLAN, expires_at: null, activated_at: null, active: true };
   if (!account) return free;
   // Expired records are removed by the Redis TTL; never report them as paid.
   if ((account.status && account.status !== "active") || (account.expires_at && Date.now() >= Number(account.expires_at))) {
     return { ...free, active: false };
   }
-  return { plan: normalizePlan(account.plan), expires_at: account.expires_at || null, active: true };
+  return { plan: normalizePlan(account.plan), expires_at: account.expires_at || null, activated_at: account.activated_at || null, active: true };
 }
 function isAdmin(ctx) { return ADMIN_IDS.has(String(ctx.from?.id || "")); }
 
@@ -44,7 +46,7 @@ function withTimeout(promise) {
   const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Upstash Redis request timed out")), REDIS_TIMEOUT_MS); });
   return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
 }
-const redis = Object.fromEntries(["get", "set", "del", "getdel", "ping"].map(name => [name, (...args) => withTimeout(rawRedis[name](...args))]));
+const redis = Object.fromEntries(["get", "set", "del", "getdel", "ping", "zadd", "zrem", "zrange", "scan"].map(name => [name, (...args) => withTimeout(rawRedis[name](...args))]));
 const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "32kb" }));
@@ -133,21 +135,34 @@ async function profilePhoto(ctx) {
     return file.file_path ? `/v1/telegram-photo/${encodeURIComponent(file.file_path)}` : null;
   } catch (err) { console.error("Profile photo lookup failed:", err.message); return null; }
 }
+// Step 1: check membership, then ask the user to approve the device.
+async function askLogin(ctx, challenge) {
+  const ticket = await readTicket(challenge);
+  if (!ticket || ticket.result) return ctx.reply("This login request has expired or has already been used. Return to the extension and try again.");
+  if (!(await checkChannelMembership(String(ctx.from.id)))) return sendJoinPrompt(ctx, challenge);
+  await ctx.reply(`🔐 Login request\n\nDevice: "${ticket.device_name}"\n\nIs this you?`, { reply_markup: { inline_keyboard: [[
+    { text: "✅ Yes, it's me", callback_data: `loginyes_${challenge}` },
+    { text: "❌ No, it's not me", callback_data: `loginno_${challenge}` }
+  ]] } });
+}
+function sendJoinPrompt(ctx, challenge) {
+  return ctx.reply("Join the required Kuronai channel, then tap Verify Membership.", { reply_markup: { inline_keyboard: [
+    [{ text: "Join channel", url: JOIN_CHANNEL_URL }],
+    [{ text: "Verify membership", callback_data: `verify_${challenge}` }]
+  ] } });
+}
+// The first Yes or No wins; a double tap does nothing.
+const claimLogin = challenge => redis.set(`jv:login-claim:${challenge}`, "1", { ex: TTL_SECONDS, nx: true });
 async function completeLogin(ctx, challenge) {
   const ticket = await readTicket(challenge);
   if (!ticket || ticket.result) return ctx.reply("This login request has expired or has already been used. Return to the extension and try again.");
   const telegramId = String(ctx.from.id);
-  const isMember = await checkChannelMembership(telegramId);
-  if (!isMember) {
-    return ctx.reply("Join the required Kuronai channel, then tap Verify Membership.", { reply_markup: { inline_keyboard: [
-      [{ text: "Join channel", url: JOIN_CHANNEL_URL }],
-      [{ text: "Verify membership", callback_data: `verify_${challenge}` }]
-    ] } });
-  }
+  if (!(await checkChannelMembership(telegramId))) return sendJoinPrompt(ctx, challenge);
+  if (!(await claimLogin(challenge))) return;
   const photoUrl = await profilePhoto(ctx);
   const accountPlan = await getAccountPlan(telegramId);
   const accountToken = crypto.randomBytes(32).toString("hex");
-  await redis.set(sessionKey(accountToken), telegramId, { ex: ACCOUNT_SESSION_TTL });
+  await addSession(redis, telegramId, accountToken, ticket.device_name, ACCOUNT_SESSION_TTL);
   ticket.result = {
     telegram_id: telegramId,
     profile_name: [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ") || "Telegram user",
@@ -155,6 +170,7 @@ async function completeLogin(ctx, challenge) {
     photo_url: photoUrl,
     plan: accountPlan.plan,
     expires_at: accountPlan.expires_at,
+    activated_at: accountPlan.activated_at,
     premium_jarvis_mb: PREMIUM_JARVIS_MB,
     account_token: accountToken,
     device_name: ticket.device_name || "Browser extension",
@@ -170,16 +186,32 @@ bot.start(async ctx => {
   if (!payload.startsWith("login_")) return ctx.reply("Kuronai secure login. Open the JV Studio extension and press Login with Telegram first.");
   const challenge = payload.slice(6);
   if (!/^[a-f0-9]{48}$/.test(challenge)) return ctx.reply("This login request is invalid. Return to the extension and try again.");
-  await completeLogin(ctx, challenge);
+  await askLogin(ctx, challenge);
 });
 bot.action(/^verify_([a-f0-9]{48})$/, async ctx => {
   await ctx.answerCbQuery("Checking channel membership…");
+  await askLogin(ctx, ctx.match[1]);
+});
+bot.action(/^loginyes_([a-f0-9]{48})$/, async ctx => {
+  await ctx.answerCbQuery();
+  await ctx.editMessageReplyMarkup(undefined).catch(() => {});
   await completeLogin(ctx, ctx.match[1]);
 });
+bot.action(/^loginno_([a-f0-9]{48})$/, async ctx => {
+  await ctx.answerCbQuery();
+  if (!(await claimLogin(ctx.match[1]))) return;
+  await redis.del(key(ctx.match[1]));
+  await ctx.editMessageText("❌ Login blocked. That request has been ended and the device was not signed in.");
+});
+registerLogins(bot, { redis });
 bot.command("myid", async ctx => {
   return ctx.reply(`Your Telegram numeric UID is: ${ctx.from.id}`);
 });
 registerActivation(bot, { redis, isAdmin });
+bot.action("continue_free", async ctx => {
+  await ctx.answerCbQuery();
+  await ctx.reply("You're on the Free plan. Send /plan any time to check it.");
+});
 app.get("/v1/telegram-photo/*", async (req, res) => {
   const filePath = req.params[0];
   if (!filePath || filePath.includes("..")) return res.sendStatus(400);
@@ -204,7 +236,9 @@ const httpServer = app.listen(port, "0.0.0.0", () => {
 
 function initializeDependencies() {
   startPolling();
+  backfillSessions(redis).catch(err => console.error("[LOGINS] backfill failed:", err.message));
   checkRedis();
+  startExpiryNotices({ redis, telegram: bot.telegram, sales: SALES_TELEGRAM_USERNAME });
 }
 
 // bot.launch() resolves only when polling STOPS, so never await it before doing other work.
